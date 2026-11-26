@@ -41,6 +41,7 @@ python fubon_probe.py --self-test --json
 """
 
 # 中文重點更新：首版唯讀探測；REST 分頁以 quote.total 驗證完整性，WebSocket 單連線量測訂閱上限與推送量，報告去除憑證資訊。
+# 中文重點更新：補抓估算改為在 Active Universe 與全市場排名各自等距取樣、以平均頁數外推；原本取前段樣本且其餘股票上限用樣本最小頁數，遇到低筆數樣本時上下限一起塌成每檔 1 頁而嚴重低估。
 
 from __future__ import annotations
 
@@ -316,27 +317,36 @@ def trade_stats(rows: Sequence[Mapping[str, Any]], quote_total: Optional[Mapping
     }
 
 
+def spread_sample(ranked: Sequence[str], n: int) -> List[str]:
+    """把排名切成 n 段，每段取中間那檔；排名本身依成交值排序，所以樣本涵蓋高、中、低流動性。"""
+    if n <= 0:
+        return []
+    if n >= len(ranked):
+        return list(ranked)
+    return list(dict.fromkeys(ranked[int((index + 0.5) * len(ranked) / n)] for index in range(n)))
+
+
 def estimate_backfill(sample_transactions: Sequence[int], universe_size: int, page_size: int,
                       per_minute: int) -> Dict[str, Any]:
-    """樣本取成交值前段，其餘股票以樣本最小頁數為上限、1 頁為下限粗估。"""
+    """樣本需為等距取樣（spread_sample），以樣本平均頁數乘以母體檔數外推。"""
     pages = [max(1, math.ceil(tx / page_size)) for tx in sample_transactions if tx is not None]
     if not pages or page_size <= 0 or per_minute <= 0:
         return {"available": False}
-    rest = max(0, universe_size - len(pages))
+    mean_pages = sum(pages) / len(pages)
     # 每檔另加一次 quote 呼叫，用來核對 total.transaction。
-    lower = sum(pages) + rest + universe_size
-    upper = sum(pages) + rest * min(pages) + universe_size
+    calls = math.ceil(mean_pages * universe_size) + universe_size
     return {
         "available": True,
         "sample_symbols": len(pages),
         "sample_pages": sum(pages),
+        "pages_mean": round(mean_pages, 2),
+        "pages_min": min(pages),
+        "pages_max": max(pages),
         "universe_size": universe_size,
         "page_size": page_size,
-        "calls_lower": lower,
-        "calls_upper": upper,
-        "minutes_lower": round(lower / per_minute, 1),
-        "minutes_upper": round(upper / per_minute, 1),
-        "basis": f"以每分鐘 {per_minute} 次計；未取樣股票每檔 1 頁～樣本最小頁數",
+        "calls": calls,
+        "minutes": round(calls / per_minute, 1),
+        "basis": f"等距取樣平均頁數 × 檔數，另加每檔 1 次 quote；以每分鐘 {per_minute} 次計，未含網路延遲",
     }
 
 
@@ -407,7 +417,8 @@ def probe_snapshot(client: RestProbeClient, context: Dict[str, Any], args: argpa
                                 "four_digit_rows": sum(1 for row in rows if UNIVERSE_PATTERN.fullmatch(str(row.get("symbol") or "")))}
             if type_code == "ALLBUT0999":
                 universe_rows.extend(rows)
-    context["market_size"] = len(build_universe(universe_rows, len(universe_rows)))
+    context["market_ranking"] = build_universe(universe_rows, len(universe_rows))
+    context["market_size"] = len(context["market_ranking"])
     universe = build_universe(universe_rows, args.universe_size)
     context["universe"] = universe
     # 樣本含指定股票，再補一檔中段流動性股票，觀察翻頁差異。
@@ -504,21 +515,24 @@ def probe_rest_trades(client: RestProbeClient, context: Dict[str, Any], args: ar
 
 def probe_backfill_estimate(client: RestProbeClient, context: Dict[str, Any], args: argparse.Namespace,
                             result: Dict[str, Any]) -> Dict[str, Any]:
-    universe = context.get("universe") or []
-    transactions: List[Optional[int]] = []
+    transactions: Dict[str, Optional[int]] = {}
     errors: Dict[str, Any] = {}
     result.update({"answers": ["Q2"], "errors": errors, "sample_transactions": transactions})
-    for symbol in universe[: args.estimate_n]:
-        payload, error = try_call(client, "intraday", "intraday.quote", symbol=symbol)
-        if error:
-            errors[symbol] = error
-            continue
-        transactions.append(_to_int(((payload or {}).get("total") or {}).get("transaction")))
     page_size = context.get("page_size") or LIMIT_CANDIDATES[0]
-    sample = [tx for tx in transactions if tx is not None]
     per_minute = BUDGET_PER_MINUTE["intraday"]
-    result["estimate_universe"] = estimate_backfill(sample, len(universe), page_size, per_minute)
-    result["estimate_full_market"] = estimate_backfill(sample, context.get("market_size") or 0, page_size, per_minute)
+    for key, ranking in (("estimate_universe", context.get("universe") or []),
+                         ("estimate_full_market", context.get("market_ranking") or [])):
+        sample = spread_sample(ranking, args.estimate_n)
+        for symbol in sample:
+            if symbol in transactions or symbol in errors:
+                continue
+            payload, error = try_call(client, "intraday", "intraday.quote", symbol=symbol)
+            if error:
+                errors[symbol] = error
+                continue
+            transactions[symbol] = _to_int(((payload or {}).get("total") or {}).get("transaction"))
+        values = [transactions[symbol] for symbol in sample if transactions.get(symbol) is not None]
+        result[key] = estimate_backfill(values, len(ranking), page_size, per_minute)
     return result
 
 
@@ -871,9 +885,14 @@ def run_self_test() -> Dict[str, Any]:
     assert infer_max_limit([{"limit": 100, "returned": 40}], 40)["max_limit"] is None
     checks += 1
 
+    assert spread_sample(list("abcdefghij"), 5) == list("bdfhj")
+    assert spread_sample(list("abc"), 5) == list("abc") and spread_sample(list("abc"), 0) == []
     estimate = estimate_backfill([10000, 3000, 900], universe_size=10, page_size=1000, per_minute=240)
-    # 樣本 10+3+1 頁；其餘 7 檔 1～1 頁；另加 10 次 quote。
-    assert (estimate["calls_lower"], estimate["calls_upper"]) == (31, 31), estimate
+    # 樣本 10+3+1 頁，平均 14/3 頁 × 10 檔 = 47 次，另加 10 次 quote。
+    assert estimate["calls"] == 57 and (estimate["pages_min"], estimate["pages_max"]) == (1, 10), estimate
+    # 11/25 實測的失敗型態：樣本混入一檔低筆數股票時，不得把其餘股票都當成 1 頁。
+    skewed = estimate_backfill([50000, 131], universe_size=100, page_size=500, per_minute=240)
+    assert skewed["calls"] == 5150, skewed
     checks += 1
 
     units = volume_unit_ratios([{"date": "2026-11-24T09:01:00+08:00", "volume": 3},
@@ -968,7 +987,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ws", action="store_true", help="加測 WebSocket（請在 09:00–13:30 盤中執行）")
     parser.add_argument("--symbols", nargs="+", default=["2330"], help="REST 逐筆探測的股票（第一檔用於 limit 探測）")
     parser.add_argument("--universe-size", type=int, default=500, help="Active Universe 檔數，與 Scanner 預設一致")
-    parser.add_argument("--estimate-n", type=int, default=30, help="全市場補抓估算的取樣檔數")
+    parser.add_argument("--estimate-n", type=int, default=30, help="補抓估算在 Active Universe 與全市場各自等距取樣的檔數")
     parser.add_argument("--page-cap", type=int, default=400, help="單檔翻頁上限")
     parser.add_argument("--ws-symbols", type=int, default=160, help="WebSocket trades 與 books 各訂閱檔數")
     parser.add_argument("--ws-batch", type=int, default=20, help="WebSocket 每次訂閱的檔數")
