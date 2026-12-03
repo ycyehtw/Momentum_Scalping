@@ -29,6 +29,7 @@ Q4. Speed／Normal 模式可用頻道（SDK adapter 已禁止 Speed 訂閱 aggre
     .venv/bin/python fubon_probe_v1_0.py                              # 14:35 後：REST 項目（需含 14:30 盤後定價）
     .venv/bin/python fubon_probe_v1_0.py --probes snapshot --ws       # 盤中 09:00–13:30：只測 WebSocket
     .venv/bin/python fubon_probe_v1_0.py --probes snapshot,rest-trades   # 晚間及隔日盤前：測保留時間
+    .venv/bin/python fubon_probe_v1_0.py --probes snapshot --ws --ws-symbols 0 --ws-indices IX0001 IX0043   # 盤中：只測指數頻道
 盤中執行 REST 項目時 quote 與翻頁不同時間點，完整性比對無效。
 憑證資訊由環境變數提供：FUBON_PERSONAL_ID、FUBON_CERT_PATH、FUBON_CERT_PASSWORD（選填），
 以及 FUBON_API_KEY（選填）；建議不要設定 FUBON_PASSWORD，改由 getpass 詢問，避免密碼留在 shell 歷史。
@@ -42,6 +43,7 @@ python fubon_probe.py --self-test --json
 
 # 中文重點更新：首版唯讀探測；REST 分頁以 quote.total 驗證完整性，WebSocket 單連線量測訂閱上限與推送量，報告去除憑證資訊。
 # 中文重點更新：補抓估算改為在 Active Universe 與全市場排名各自等距取樣、以平均頁數外推；原本取前段樣本且其餘股票上限用樣本最小頁數，遇到低筆數樣本時上下限一起塌成每檔 1 頁而嚴重低估。
+# 中文重點更新：WebSocket 可另外訂閱 indices 頻道（--ws-indices），確認 Speed 模式能否錄製盤中指數；指數先於股票訂閱，不受訂閱上限測試影響。
 
 from __future__ import annotations
 
@@ -608,7 +610,7 @@ def probe_fugle_compare(client: RestProbeClient, context: Dict[str, Any], args: 
 class WsRecorder:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.acks = {"trades": 0, "books": 0, "other": 0}
+        self.acks = {"trades": 0, "books": 0, "indices": 0, "other": 0}
         self.errors: List[Dict[str, Any]] = []
         self.events: Dict[str, int] = {}
         self.window_started: Optional[float] = None
@@ -675,18 +677,27 @@ class WsRecorder:
                     "error_count": len(self.errors), "disconnects": self.disconnects, "channels": channels}
 
 
+def ws_subscription_plan(symbols: Sequence[str], indices: Sequence[str], batch: int) -> List[Tuple[str, List[str]]]:
+    """指數先訂閱，避免股票訂閱撞到上限後指數頻道沒有機會被測到。"""
+    plan: List[Tuple[str, List[str]]] = [("indices", list(indices))] if indices else []
+    for channel in ("trades", "books"):
+        plan.extend((channel, list(symbols[index:index + batch])) for index in range(0, len(symbols), batch))
+    return plan
+
+
 def probe_ws(sdk: Any, mode: Any, context: Dict[str, Any], args: argparse.Namespace,
              result: Dict[str, Any]) -> Dict[str, Any]:
     started = _now()
     symbols = (context.get("universe") or [])[: args.ws_symbols]
+    indices = list(args.ws_indices)
     result.update({"answers": ["Q1", "Q3", "Q4"], "mode": getattr(mode, "value", str(mode)),
                    "run_at": started.isoformat(timespec="seconds"),
                    "in_regular_session": in_regular_session(started),
                    "per_account_limit": "未測：單一連線無法判定是否與同帳號其他程式共用",
-                   "requested_symbols": len(symbols),
+                   "requested_symbols": len(symbols), "requested_indices": indices,
                    "rate_basis": f"{args.ws_seconds:.0f} 秒視窗、成交值前 {len(symbols)} 檔放大成全日，只是粗估"})
-    if not symbols:
-        result["skipped"] = "需要先執行 snapshot 取得 Active Universe"
+    if not symbols and not indices:
+        result["skipped"] = "需要先執行 snapshot 取得 Active Universe，或指定 --ws-indices"
         return result
     recorder = WsRecorder()
     stock = sdk.marketdata.websocket_client.stock
@@ -694,13 +705,9 @@ def probe_ws(sdk: Any, mode: Any, context: Dict[str, Any], args: argparse.Namesp
     stock.on("disconnect", lambda *items: recorder.disconnects.append([str(item) for item in items]))
     try:
         call_with_timeout(stock.connect, 20)
-        for channel in ("trades", "books"):
-            for index in range(0, len(symbols), args.ws_batch):
-                batch = symbols[index:index + args.ws_batch]
-                stock.subscribe({"channel": channel, "symbols": batch})
-                time.sleep(0.5)
-                if recorder.errors:
-                    break
+        for channel, batch in ws_subscription_plan(symbols, indices, args.ws_batch):
+            stock.subscribe({"channel": channel, "symbols": batch})
+            time.sleep(0.5)
             if recorder.errors:
                 break
         time.sleep(2.0)
@@ -715,11 +722,18 @@ def probe_ws(sdk: Any, mode: Any, context: Dict[str, Any], args: argparse.Namesp
     acks_total = sum(recorder.acks.values())
     result.update(recorder.summary(window))
     result["window_seconds"] = round(window, 1)
+    if indices:
+        messages = result["channels"].get("indices", {}).get("messages", 0)
+        # 確認數與資料兩者都要有，才算 Speed 模式可錄指數。
+        result["indices_check"] = {"requested": len(indices), "acked": recorder.acks["indices"],
+                                   "data_messages": messages,
+                                   "ok": recorder.acks["indices"] == len(indices) and messages > 0}
     first_error = recorder.errors[0] if recorder.errors else None
     result["interpretation"] = (
         f"第一個 error 出現前已確認 {sum(first_error['acks_before'].values())} 個訂閱；"
         "若約為 300 且 trades＋books 合計，代表訂閱數按頻道×股票計算"
-        if first_error else f"共確認 {acks_total} 個訂閱且無 error；上限高於此數或不按頻道×股票計算")
+        if first_error else f"共確認 {acks_total} 個訂閱且無 error；上限高於此數或不按頻道×股票計算"
+        if symbols else "只訂閱指數，未測訂閱上限")
     if not result["in_regular_session"]:
         result["rate_note"] = "非 09:00–13:30 盤中執行：推送量與資料量估計無效，只有訂閱上限結果可用"
     return result
@@ -954,12 +968,23 @@ def run_self_test() -> Dict[str, Any]:
     recorder.window_started = 0.0
     recorder.on_message(json.dumps({"event": "data", "channel": "books", "data": {"symbol": "2330", "isTrial": True}}))
     summary = recorder.summary(10.0)
-    assert summary["errors"][0]["acks_before"] == {"trades": 1, "books": 1, "other": 0}
+    assert summary["errors"][0]["acks_before"] == {"trades": 1, "books": 1, "indices": 0, "other": 0}
     assert summary["channels"]["books"]["trial_messages"] == 1
     # 放大基準必須是該頻道實際確認的訂閱數（1 檔），不是要求的檔數。
     books = summary["channels"]["books"]
     assert books["acked_symbols"] == 1
     assert books["session_bytes_estimate_per_500_symbols"] == round(books["window_bytes"] / 10.0 * 16200 * 500)
+    checks += 1
+
+    # 指數必須排在第一個，否則股票訂閱撞到上限時就測不到指數頻道。
+    plan = ws_subscription_plan(["a", "b", "c"], ["IX0001", "IX0043"], 2)
+    assert plan == [("indices", ["IX0001", "IX0043"]), ("trades", ["a", "b"]), ("trades", ["c"]),
+                    ("books", ["a", "b"]), ("books", ["c"])], plan
+    assert ws_subscription_plan([], ["IX0001"], 20) == [("indices", ["IX0001"])]
+    assert [channel for channel, _ in ws_subscription_plan(["a"], [], 20)] == ["trades", "books"]
+    recorder = WsRecorder()
+    recorder.on_message(json.dumps({"event": "subscribed", "data": {"channel": "indices", "symbol": "IX0001"}}))
+    assert recorder.acks["indices"] == 1 and recorder.acks["other"] == 0
     checks += 1
 
     monday_open = datetime(2026, 11, 23, 9, 30, tzinfo=TAIPEI_TZ)
@@ -990,6 +1015,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--estimate-n", type=int, default=30, help="補抓估算在 Active Universe 與全市場各自等距取樣的檔數")
     parser.add_argument("--page-cap", type=int, default=400, help="單檔翻頁上限")
     parser.add_argument("--ws-symbols", type=int, default=160, help="WebSocket trades 與 books 各訂閱檔數")
+    parser.add_argument("--ws-indices", nargs="*", default=[], help="WebSocket 另外訂閱的指數代號（例如 IX0001 IX0043），先於股票訂閱")
     parser.add_argument("--ws-batch", type=int, default=20, help="WebSocket 每次訂閱的檔數")
     parser.add_argument("--ws-seconds", type=float, default=60.0, help="訂閱完成後的量測秒數")
     parser.add_argument("--out", help=f"報告路徑；預設寫入 {DEFAULT_REPORT_DIR}/fubon_probe_<時間>.json")
